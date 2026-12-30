@@ -5,7 +5,19 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const OP_NONE: u8 = 0;
+const OP_TRASH: u8 = 1;
+const OP_RESTORE: u8 = 2;
+const OP_PERM_DELETE: u8 = 3;
+const OP_EMPTY_TRASH: u8 = 4;
+
+static BUSY_OP: AtomicU8 = AtomicU8::new(OP_NONE);
+static OP_DONE: AtomicUsize = AtomicUsize::new(0);
+static OP_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static SCAN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 mod font;
 mod trash;
@@ -253,11 +265,13 @@ fn scan_dir(dir: &std::path::Path, parent: u32, sc: &mut ScanData) -> (u64, u32)
                     if last_child == NOPARENT { sc.nodes[my_idx as usize].first_child = idx; }
                     else { sc.nodes[last_child as usize].next_sibling = idx; }
                     last_child = idx;
+                    SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
     }
 
+    SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
     sc.nodes[my_idx as usize].size = total;
     (total, my_idx)
 }
@@ -715,16 +729,22 @@ struct AppState {
     tiles: Vec<Tile>,
     list_entries: Vec<ListEntry>,
     list_scroll: f32,
+    list_vel: f32,
     list_sel: Vec<u32>,
     sel: Option<u32>,
     sel_acked: bool,
     redraw: bool,
+
+    // Cached window buffer geometry (avoid setBuffersGeometry every frame)
+    buf_w: i32,
+    buf_h: i32,
 
     // Active view mode & Safety Net (Trash / Recycle Bin)
     view_mode: ViewMode,
     prev_mode: ViewMode,
     trash_items: Vec<trash::TrashItem>,
     trash_scroll: f32,
+    trash_vel: f32,
     confirm_empty_trash: bool,
     trash_dirty_scan: bool,
 
@@ -736,6 +756,7 @@ struct AppState {
     // Touch & gesture state
     touch: Option<(f32, f32)>,
     last_touch: Option<(f32, f32)>,
+    last_move_t: Option<Instant>,
     moved: bool,
     swipe_back: bool,
     pinching: bool,
@@ -983,6 +1004,8 @@ unsafe extern "C" fn on_window_created(_a: *mut ANativeActivity, w: *mut ANative
     let st = state();
     st.window = w;
     st.has_window = true;
+    st.buf_w = 0;
+    st.buf_h = 0;
     st.redraw = true;
     if st.scanned { rebuild_tiles(); }
 }
@@ -1023,6 +1046,10 @@ fn start_scan() {
     st.scanned = false;
     st.sel = None;
     st.sel_acked = false;
+    st.list_sel.clear();
+    st.list_vel = 0.0;
+    st.trash_vel = 0.0;
+    SCAN_COUNT.store(0, Ordering::Relaxed);
     reset_viewport(st);
     st.redraw = true;
 
@@ -1056,133 +1083,166 @@ unsafe fn input_loop() {
     loop {
         let q = INPUTQ.load(Ordering::Acquire);
         if q.is_null() || !has_state() {
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(60));
             continue;
         }
-        let mut ev: *mut AInputEvent = std::ptr::null_mut();
-        if AInputQueue_getEvent(q, &mut ev) < 0 || ev.is_null() {
-            std::thread::sleep(std::time::Duration::from_millis(16));
-            continue;
-        }
-        if AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION {
-            let action = AMotionEvent_getAction(ev) & 0xFF;
-            let count = AMotionEvent_getPointerCount(ev);
-            let x0 = AMotionEvent_getX(ev, 0);
-            let y0 = AMotionEvent_getY(ev, 0);
-            let st = state();
-            let l = current_layout(st);
-            let sc = l.sc;
-            match action {
-                AMOTION_ACTION_DOWN => {
-                    st.touch = Some((x0, y0));
-                    st.last_touch = Some((x0, y0));
-                    st.moved = false;
-                    st.swipe_back = false;
-                    st.pinching = false;
-                }
-                AMOTION_ACTION_POINTER_DOWN => {
-                    if st.view_mode == ViewMode::Treemap && count >= 2 && !st.tiles.is_empty() {
-                        let x1 = AMotionEvent_getX(ev, 1);
-                        let y1 = AMotionEvent_getY(ev, 1);
-                        st.pinching = true;
-                        st.moved = true;
-                        st.swipe_back = false;
-                        st.pinch_dist = (x1 - x0).hypot(y1 - y0).max(1.0);
-                        st.pinch_mid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-                    }
-                }
-                AMOTION_ACTION_MOVE => {
-                    if st.pinching && count >= 2 {
-                        let x1 = AMotionEvent_getX(ev, 1);
-                        let y1 = AMotionEvent_getY(ev, 1);
-                        let dist = (x1 - x0).hypot(y1 - y0).max(1.0);
-                        let mid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-                        st.pan_x -= mid.0 - st.pinch_mid.0;
-                        st.pan_y -= mid.1 - st.pinch_mid.1;
-                        let factor = (dist / st.pinch_dist).clamp(0.5, 2.0);
-                        zoom_at(st, &l, st.zoom * factor, mid.0, mid.1);
-                        st.pinch_dist = dist;
-                        st.pinch_mid = mid;
-                    } else if !st.pinching {
-                        if let Some((dx, dy)) = st.touch {
-                            if (x0 - dx).abs() > 10.0 * sc || (y0 - dy).abs() > 10.0 * sc {
-                                st.moved = true;
-                            }
-                            match st.view_mode {
-                                ViewMode::Trash => {
-                                    if let Some((_lx, ly)) = st.last_touch {
-                                        if (y0 - dy).abs() >= (x0 - dx).abs() {
-                                            st.trash_scroll -= y0 - ly;
-                                            clamp_trash_scroll(st, &l);
-                                            st.redraw = true;
-                                        } else if x0 - dx > 36.0 * sc && (y0 - dy).abs() < 48.0 * sc {
-                                            st.swipe_back = true;
-                                        }
-                                    }
-                                }
-                                ViewMode::List => {
-                                    if let Some((_lx, ly)) = st.last_touch {
-                                        if (y0 - dy).abs() >= (x0 - dx).abs() {
-                                            st.list_scroll -= y0 - ly;
-                                            clamp_list_scroll(st, &l);
-                                            st.redraw = true;
-                                        } else if x0 - dx > 36.0 * sc && (y0 - dy).abs() < 48.0 * sc {
-                                            st.swipe_back = true;
-                                        }
-                                    }
-                                }
-                                ViewMode::Treemap => {
-                                    if st.zoom > 1.01 {
-                                        if let Some((lx, ly)) = st.last_touch {
-                                            st.pan_x -= x0 - lx;
-                                            st.pan_y -= y0 - ly;
-                                            clamp_viewport(st, &l);
-                                            st.redraw = true;
-                                        }
-                                    } else if x0 - dx > 36.0 * sc && (y0 - dy).abs() < 48.0 * sc {
-                                        st.swipe_back = true;
-                                    }
-                                }
-                            }
-                        }
-                        st.last_touch = Some((x0, y0));
-                    }
-                }
-                AMOTION_ACTION_POINTER_UP => {
-                    if count <= 2 {
-                        st.pinching = false;
-                        st.moved = true;
-                        st.last_touch = None;
-                    }
-                }
-                AMOTION_ACTION_UP | AMOTION_ACTION_CANCEL => {
-                    let was_pinch = st.pinching;
-                    st.pinching = false;
-                    st.last_touch = None;
-                    if st.touch.take().is_some() && !was_pinch && action == AMOTION_ACTION_UP {
-                        if st.swipe_back && st.view_mode == ViewMode::Trash {
-                            exit_trash(st);
-                        } else if st.swipe_back && (st.view_mode == ViewMode::List || st.zoom <= 1.01) {
-                            if st.view_mode == ViewMode::List && !st.list_sel.is_empty() {
-                                st.list_sel.clear();
-                                let nl = current_layout(st);
-                                clamp_list_scroll(st, &nl);
-                                st.redraw = true;
-                            } else if st.path_stack.len() > 1 {
-                                st.path_stack.pop();
-                                st.list_scroll = 0.0;
-                                reset_viewport(st);
-                                rebuild_tiles();
-                            }
-                        } else if !st.moved {
-                            handle_tap(x0, y0);
-                        }
-                    }
-                }
-                _ => {}
+        let mut got_any = false;
+        loop {
+            let mut ev: *mut AInputEvent = std::ptr::null_mut();
+            if AInputQueue_getEvent(q, &mut ev) < 0 || ev.is_null() {
+                break;
             }
+            got_any = true;
+            if AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION {
+                let action = AMotionEvent_getAction(ev) & 0xFF;
+                let count = AMotionEvent_getPointerCount(ev);
+                let x0 = AMotionEvent_getX(ev, 0);
+                let y0 = AMotionEvent_getY(ev, 0);
+                let st = state();
+                let l = current_layout(st);
+                let sc = l.sc;
+                let now = Instant::now();
+                match action {
+                    AMOTION_ACTION_DOWN => {
+                        st.touch = Some((x0, y0));
+                        st.last_touch = Some((x0, y0));
+                        st.last_move_t = Some(now);
+                        st.list_vel = 0.0;
+                        st.trash_vel = 0.0;
+                        st.moved = false;
+                        st.swipe_back = false;
+                        st.pinching = false;
+                    }
+                    AMOTION_ACTION_POINTER_DOWN => {
+                        if st.view_mode == ViewMode::Treemap && count >= 2 && !st.tiles.is_empty() {
+                            let x1 = AMotionEvent_getX(ev, 1);
+                            let y1 = AMotionEvent_getY(ev, 1);
+                            st.pinching = true;
+                            st.moved = true;
+                            st.swipe_back = false;
+                            st.pinch_dist = (x1 - x0).hypot(y1 - y0).max(1.0);
+                            st.pinch_mid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                        }
+                    }
+                    AMOTION_ACTION_MOVE => {
+                        if st.pinching && count >= 2 {
+                            let x1 = AMotionEvent_getX(ev, 1);
+                            let y1 = AMotionEvent_getY(ev, 1);
+                            let dist = (x1 - x0).hypot(y1 - y0).max(1.0);
+                            let mid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                            st.pan_x -= mid.0 - st.pinch_mid.0;
+                            st.pan_y -= mid.1 - st.pinch_mid.1;
+                            let factor = (dist / st.pinch_dist).clamp(0.5, 2.0);
+                            zoom_at(st, &l, st.zoom * factor, mid.0, mid.1);
+                            st.pinch_dist = dist;
+                            st.pinch_mid = mid;
+                        } else if !st.pinching {
+                            let dt = st.last_move_t
+                                .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                                .unwrap_or(0.016)
+                                .clamp(0.002, 0.1);
+                            if let Some((dx, dy)) = st.touch {
+                                if (x0 - dx).abs() > 10.0 * sc || (y0 - dy).abs() > 10.0 * sc {
+                                    st.moved = true;
+                                }
+                                match st.view_mode {
+                                    ViewMode::Trash => {
+                                        if let Some((_lx, ly)) = st.last_touch {
+                                            if (y0 - dy).abs() >= (x0 - dx).abs() {
+                                                let delta = y0 - ly;
+                                                st.trash_scroll -= delta;
+                                                let inst_v = (-delta / dt).clamp(-5500.0, 5500.0);
+                                                st.trash_vel = st.trash_vel * 0.45 + inst_v * 0.55;
+                                                clamp_trash_scroll(st, &l);
+                                                st.redraw = true;
+                                            } else if x0 - dx > 36.0 * sc && (y0 - dy).abs() < 48.0 * sc {
+                                                st.swipe_back = true;
+                                                st.trash_vel = 0.0;
+                                            }
+                                        }
+                                    }
+                                    ViewMode::List => {
+                                        if let Some((_lx, ly)) = st.last_touch {
+                                            if (y0 - dy).abs() >= (x0 - dx).abs() {
+                                                let delta = y0 - ly;
+                                                st.list_scroll -= delta;
+                                                let inst_v = (-delta / dt).clamp(-5500.0, 5500.0);
+                                                st.list_vel = st.list_vel * 0.45 + inst_v * 0.55;
+                                                clamp_list_scroll(st, &l);
+                                                st.redraw = true;
+                                            } else if x0 - dx > 36.0 * sc && (y0 - dy).abs() < 48.0 * sc {
+                                                st.swipe_back = true;
+                                                st.list_vel = 0.0;
+                                            }
+                                        }
+                                    }
+                                    ViewMode::Treemap => {
+                                        if st.zoom > 1.01 {
+                                            if let Some((lx, ly)) = st.last_touch {
+                                                st.pan_x -= x0 - lx;
+                                                st.pan_y -= y0 - ly;
+                                                clamp_viewport(st, &l);
+                                                st.redraw = true;
+                                            }
+                                        } else if x0 - dx > 36.0 * sc && (y0 - dy).abs() < 48.0 * sc {
+                                            st.swipe_back = true;
+                                        }
+                                    }
+                                }
+                            }
+                            st.last_touch = Some((x0, y0));
+                            st.last_move_t = Some(now);
+                        }
+                    }
+                    AMOTION_ACTION_POINTER_UP => {
+                        if count <= 2 {
+                            st.pinching = false;
+                            st.moved = true;
+                            st.last_touch = None;
+                        }
+                    }
+                    AMOTION_ACTION_UP | AMOTION_ACTION_CANCEL => {
+                        let was_pinch = st.pinching;
+                        let stale_ms = st.last_move_t
+                            .map(|t| now.saturating_duration_since(t).as_millis())
+                            .unwrap_or(999);
+                        st.pinching = false;
+                        st.last_touch = None;
+                        st.last_move_t = None;
+                        if stale_ms > 80 || action == AMOTION_ACTION_CANCEL || !st.moved || st.swipe_back {
+                            st.list_vel = 0.0;
+                            st.trash_vel = 0.0;
+                        }
+                        if st.touch.take().is_some() && !was_pinch && action == AMOTION_ACTION_UP {
+                            if BUSY_OP.load(Ordering::Acquire) != OP_NONE {
+                                // Ignore interactions while background file operation is running
+                            } else if st.swipe_back && st.view_mode == ViewMode::Trash {
+                                exit_trash(st);
+                            } else if st.swipe_back && (st.view_mode == ViewMode::List || st.zoom <= 1.01) {
+                                if st.view_mode == ViewMode::List && !st.list_sel.is_empty() {
+                                    st.list_sel.clear();
+                                    let nl = current_layout(st);
+                                    clamp_list_scroll(st, &nl);
+                                    st.redraw = true;
+                                } else if st.path_stack.len() > 1 {
+                                    st.path_stack.pop();
+                                    st.list_scroll = 0.0;
+                                    reset_viewport(st);
+                                    rebuild_tiles();
+                                }
+                            } else if !st.moved {
+                                handle_tap(x0, y0);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            AInputQueue_finishEvent(q, ev, 1);
         }
-        AInputQueue_finishEvent(q, ev, 1);
+        if !got_any {
+            std::thread::sleep(Duration::from_millis(4));
+        }
     }
 }
 
@@ -1256,12 +1316,7 @@ unsafe fn handle_tap(x: f32, y: f32) {
         if l.trash_bar_h > 0 && y < l.trash_list_y as f32 {
             if st.confirm_empty_trash {
                 if l.empty_yes_btn.contains(x, y) {
-                    let ok = trash::empty_trash();
-                    log(&format!("empty_trash result: {}", ok));
-                    st.trash_items = trash::list_trash();
-                    st.confirm_empty_trash = false;
-                    st.trash_scroll = 0.0;
-                    st.redraw = true;
+                    spawn_empty_trash();
                 } else if l.empty_no_btn.contains(x, y) {
                     st.confirm_empty_trash = false;
                     st.redraw = true;
@@ -1292,23 +1347,10 @@ unsafe fn handle_tap(x: f32, y: f32) {
             }
             if let Some(i) = restore_idx {
                 let item = st.trash_items[i].clone();
-                let ok = trash::restore_item(&item);
-                log(&format!("restore {}: {}", item.orig_path, ok));
-                if ok { st.trash_dirty_scan = true; }
-                st.trash_items = trash::list_trash();
-                st.confirm_empty_trash = false;
-                let nl = current_layout(st);
-                clamp_trash_scroll(st, &nl);
-                st.redraw = true;
+                spawn_trash_restore(item);
             } else if let Some(i) = del_idx {
                 let item = st.trash_items[i].clone();
-                let ok = trash::permanent_delete(&item);
-                log(&format!("permanent_delete {}: {}", item.orig_path, ok));
-                st.trash_items = trash::list_trash();
-                st.confirm_empty_trash = false;
-                let nl = current_layout(st);
-                clamp_trash_scroll(st, &nl);
-                st.redraw = true;
+                spawn_trash_perm_delete(item);
             }
         }
         return;
@@ -1452,26 +1494,46 @@ fn node_full_path(data: &ScanData, target: u32) -> String {
     path
 }
 
+fn spawn_move_to_trash(items: Vec<(String, u64, bool)>) {
+    if items.is_empty() || BUSY_OP.load(Ordering::Acquire) != OP_NONE { return; }
+    let st = state();
+    st.list_sel.clear();
+    st.sel = None;
+    st.sel_acked = false;
+    st.list_vel = 0.0;
+    let total = items.len();
+    OP_DONE.store(0, Ordering::Relaxed);
+    OP_TOTAL.store(total, Ordering::Relaxed);
+    BUSY_OP.store(OP_TRASH, Ordering::Release);
+    st.redraw = true;
+
+    std::thread::Builder::new().name("trash-op".into()).spawn(move || {
+        for (idx, (path, size, is_dir)) in items.into_iter().enumerate() {
+            let ok = trash::move_to_trash(&path, size, is_dir);
+            log(&format!("move_to_trash {}/{} {}: {}", idx + 1, total, path, ok));
+            OP_DONE.store(idx + 1, Ordering::Relaxed);
+        }
+        let trash_items = trash::list_trash();
+        let st = state();
+        st.trash_items = trash_items;
+        st.scanned = false;
+        st.data = None;
+        st.tiles.clear();
+        st.list_entries.clear();
+        BUSY_OP.store(OP_NONE, Ordering::Release);
+        start_scan();
+    }).ok();
+}
+
 unsafe fn delete_sel() {
     let st = state();
     let target = match st.sel { Some(n) => n, None => return };
-    let data = match &st.data { Some(d) => d, None => return };
-    let target_node = data.node(target);
-    let target_size = target_node.size;
-    let target_is_dir = target_node.is_dir;
-    let path = node_full_path(data, target);
-
-    log(&format!("move_to_trash: {}", path));
-    st.sel = None;
-    st.sel_acked = false;
-    let ok = trash::move_to_trash(&path, target_size, target_is_dir);
-    log(&format!("move_to_trash result: {}", ok));
-    st.trash_items = trash::list_trash();
-    st.scanned = false;
-    st.data = None;
-    st.tiles.clear();
-    st.list_entries.clear();
-    start_scan();
+    let item = {
+        let data = match &st.data { Some(d) => d, None => return };
+        let n = data.node(target);
+        (node_full_path(data, target), n.size, n.is_dir)
+    };
+    spawn_move_to_trash(vec![item]);
 }
 
 unsafe fn delete_list_sel() {
@@ -1487,21 +1549,90 @@ unsafe fn delete_list_sel() {
             })
             .collect()
     };
-    st.list_sel.clear();
-    st.sel = None;
-    st.sel_acked = false;
+    spawn_move_to_trash(items);
+}
 
-    for (path, size, is_dir) in items {
-        let ok = trash::move_to_trash(&path, size, is_dir);
-        log(&format!("move_to_trash(multi) {}: {}", path, ok));
-    }
+fn spawn_trash_restore(item: trash::TrashItem) {
+    if BUSY_OP.load(Ordering::Acquire) != OP_NONE { return; }
+    let st = state();
+    st.confirm_empty_trash = false;
+    st.trash_vel = 0.0;
+    OP_DONE.store(0, Ordering::Relaxed);
+    OP_TOTAL.store(1, Ordering::Relaxed);
+    BUSY_OP.store(OP_RESTORE, Ordering::Release);
+    st.redraw = true;
 
-    st.trash_items = trash::list_trash();
-    st.scanned = false;
-    st.data = None;
-    st.tiles.clear();
-    st.list_entries.clear();
-    start_scan();
+    std::thread::Builder::new().name("restore-op".into()).spawn(move || {
+        let ok = trash::restore_item(&item);
+        log(&format!("restore {}: {}", item.orig_path, ok));
+        OP_DONE.store(1, Ordering::Relaxed);
+        let trash_items = trash::list_trash();
+        unsafe {
+            let st = state();
+            if ok { st.trash_dirty_scan = true; }
+            st.trash_items = trash_items;
+            let nl = current_layout(st);
+            clamp_trash_scroll(st, &nl);
+            BUSY_OP.store(OP_NONE, Ordering::Release);
+            st.redraw = true;
+        }
+    }).ok();
+}
+
+fn spawn_trash_perm_delete(item: trash::TrashItem) {
+    if BUSY_OP.load(Ordering::Acquire) != OP_NONE { return; }
+    let st = state();
+    st.confirm_empty_trash = false;
+    st.trash_vel = 0.0;
+    OP_DONE.store(0, Ordering::Relaxed);
+    OP_TOTAL.store(1, Ordering::Relaxed);
+    BUSY_OP.store(OP_PERM_DELETE, Ordering::Release);
+    st.redraw = true;
+
+    std::thread::Builder::new().name("perm-del-op".into()).spawn(move || {
+        let ok = trash::permanent_delete(&item);
+        log(&format!("permanent_delete {}: {}", item.orig_path, ok));
+        OP_DONE.store(1, Ordering::Relaxed);
+        let trash_items = trash::list_trash();
+        unsafe {
+            let st = state();
+            st.trash_items = trash_items;
+            let nl = current_layout(st);
+            clamp_trash_scroll(st, &nl);
+            BUSY_OP.store(OP_NONE, Ordering::Release);
+            st.redraw = true;
+        }
+    }).ok();
+}
+
+fn spawn_empty_trash() {
+    if BUSY_OP.load(Ordering::Acquire) != OP_NONE { return; }
+    let st = state();
+    let total = st.trash_items.len().max(1);
+    st.confirm_empty_trash = false;
+    st.trash_vel = 0.0;
+    OP_DONE.store(0, Ordering::Relaxed);
+    OP_TOTAL.store(total, Ordering::Relaxed);
+    BUSY_OP.store(OP_EMPTY_TRASH, Ordering::Release);
+    st.redraw = true;
+
+    std::thread::Builder::new().name("empty-trash-op".into()).spawn(|| {
+        let ok = trash::empty_trash_progress(|done, tot| {
+            OP_DONE.store(done, Ordering::Relaxed);
+            OP_TOTAL.store(tot, Ordering::Relaxed);
+        });
+        log(&format!("empty_trash result: {}", ok));
+        let trash_items = trash::list_trash();
+        unsafe {
+            let st = state();
+            st.trash_items = trash_items;
+            st.trash_scroll = 0.0;
+            let nl = current_layout(st);
+            clamp_trash_scroll(st, &nl);
+            BUSY_OP.store(OP_NONE, Ordering::Release);
+            st.redraw = true;
+        }
+    }).ok();
 }
 
 // ============================================================
@@ -1535,9 +1666,7 @@ fn fill_rect_clip(
     let (ux0, ux1) = (cx0 as usize, cx1 as usize);
     for row in (cy0 as usize)..(cy1 as usize) {
         let off = row * stride;
-        for p in &mut pixels[off + ux0..off + ux1] {
-            *p = abgr;
-        }
+        pixels[off + ux0..off + ux1].fill(abgr);
     }
 }
 
@@ -1867,13 +1996,106 @@ fn draw_check_icon(
     }
 }
 
+fn draw_progress_bar(
+    pixels: &mut [u32],
+    stride: usize,
+    bw: usize,
+    bh: usize,
+    rect: IRect,
+    clip: IRect,
+    done: usize,
+    total: usize,
+) {
+    fill_rect_clip(pixels, stride, bw, bh, rect.x0, rect.y0, rect.x1, rect.y1, clip, COL_BTN_DIM);
+    let rw = rect.width().max(1);
+    if total > 1 {
+        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+        let fw = ((rw as f32) * frac).round().max(4.0) as i32;
+        fill_rect_clip(pixels, stride, bw, bh, rect.x0, rect.y0, (rect.x0 + fw).min(rect.x1), rect.y1, clip, COL_ACCENT);
+    } else {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0) as f64;
+        let phase = ((t / 650.0).sin() * 0.5 + 0.5) as f32;
+        let bar_w = ((rw as f32) * 0.34).round().max(16.0) as i32;
+        let bar_x = rect.x0 + (((rw - bar_w).max(0) as f32) * phase) as i32;
+        fill_rect_clip(pixels, stride, bw, bh, bar_x, rect.y0, (bar_x + bar_w).min(rect.x1), rect.y1, clip, COL_ACCENT);
+    }
+}
+
+fn draw_busy_overlay(
+    pixels: &mut [u32],
+    stride: usize,
+    bw: usize,
+    bh: usize,
+    l: &Layout,
+    clip: IRect,
+    busy_op: u8,
+    s_bg: i32,
+    s_sm: i32,
+) {
+    if busy_op == OP_NONE || clip.height() <= 40 { return; }
+    let done = OP_DONE.load(Ordering::Relaxed);
+    let total = OP_TOTAL.load(Ordering::Relaxed);
+    let title = match busy_op {
+        OP_TRASH => "MOVING TO TRASH",
+        OP_RESTORE => "RESTORING",
+        OP_PERM_DELETE => "DELETING FOREVER",
+        OP_EMPTY_TRASH => "EMPTYING TRASH",
+        _ => "PROCESSING",
+    };
+    let sub = if total > 1 {
+        format!("{} / {} ITEMS", done.min(total), total)
+    } else {
+        "PLEASE WAIT...".to_string()
+    };
+
+    // Progress strip right below header
+    let strip_h = (5.0 * l.sc).round().max(4.0) as i32;
+    let strip_rect = IRect { x0: 0, y0: l.hh + l.accent_h, x1: l.w, y1: l.hh + l.accent_h + strip_h };
+    let full = IRect { x0: 0, y0: 0, x1: l.w, y1: l.h };
+    draw_progress_bar(pixels, stride, bw, bh, strip_rect, full, done, total);
+
+    // Centered progress card
+    let card_w = ((l.w as f32) * 0.84) as i32;
+    let card_h = ((122.0 * l.sc).round() as i32).min(clip.height() - 2 * l.pad).max(64);
+    let cx0 = (l.w - card_w) / 2;
+    let cy0 = clip.y0 + (clip.height() - card_h) / 2;
+    let card = IRect { x0: cx0, y0: cy0, x1: cx0 + card_w, y1: cy0 + card_h };
+    let border = (2.0 * l.sc).round().max(2.0) as i32;
+
+    fill_rect_clip(pixels, stride, bw, bh, card.x0 - border, card.y0 - border, card.x1 + border, card.y1 + border, clip, COL_BTN_BORDER);
+    fill_rect_clip(pixels, stride, bw, bh, card.x0, card.y0, card.x1, card.y1, clip, COL_SURFACE);
+    fill_rect_clip(pixels, stride, bw, bh, card.x0, card.y0, card.x1, card.y0 + l.accent_h, clip, COL_ACCENT);
+
+    let bar_h = (8.0 * l.sc).round().max(6.0) as i32;
+    let bar_y1 = card.y1 - l.pad * 2;
+    let bar_y0 = (bar_y1 - bar_h).max(card.y0 + l.accent_h);
+    let bar_rect = IRect { x0: card.x0 + l.pad * 2, y0: bar_y0, x1: card.x1 - l.pad * 2, y1: bar_y1 };
+    draw_progress_bar(pixels, stride, bw, bh, bar_rect, clip, done, total);
+
+    let text_top = card.y0 + l.accent_h + l.pad;
+    let text_bot = (bar_y0 - l.pad).max(text_top + 4);
+    let text_mid = text_top + (text_bot - text_top) / 2;
+    let top_rect = IRect { x0: card.x0 + l.pad, y0: text_top, x1: card.x1 - l.pad, y1: text_mid };
+    let bot_rect = IRect { x0: card.x0 + l.pad, y0: text_mid, x1: card.x1 - l.pad, y1: text_bot };
+    let ts = if text_width(title, s_bg) <= top_rect.width() { s_bg } else { s_sm };
+    draw_centered_text(pixels, stride, bw, bh, title, top_rect, ts, COL_TXT, false);
+    draw_centered_text(pixels, stride, bw, bh, &sub, bot_rect, s_sm, COL_ACCENT, false);
+}
+
 unsafe fn render_frame() {
     let st = state();
     if !st.has_window || st.window.is_null() { return; }
     let w = ANativeWindow_getWidth(st.window);
     let h = ANativeWindow_getHeight(st.window);
     if w <= 0 || h <= 0 { return; }
-    let _ = ANativeWindow_setBuffersGeometry(st.window, w, h, WINDOW_FORMAT_RGBA_8888);
+    if st.buf_w != w || st.buf_h != h {
+        let _ = ANativeWindow_setBuffersGeometry(st.window, w, h, WINDOW_FORMAT_RGBA_8888);
+        st.buf_w = w;
+        st.buf_h = h;
+    }
 
     let mut buf: ANativeWindow_Buffer = std::mem::zeroed();
     if ANativeWindow_lock(st.window, &mut buf, std::ptr::null_mut()) != 0 {
@@ -1884,9 +2106,11 @@ unsafe fn render_frame() {
     let stride = buf.stride as usize;
     let pixels = std::slice::from_raw_parts_mut(buf.bits as *mut u32, stride * bh);
 
+    let busy_op = BUSY_OP.load(Ordering::Acquire);
     let in_trash = st.view_mode == ViewMode::Trash;
-    let show_ib = (st.view_mode == ViewMode::Treemap && st.sel.is_some() && st.sel_acked)
-        || (st.view_mode == ViewMode::List && !st.list_sel.is_empty());
+    let show_ib = busy_op == OP_NONE
+        && ((st.view_mode == ViewMode::Treemap && st.sel.is_some() && st.sel_acked)
+            || (st.view_mode == ViewMode::List && !st.list_sel.is_empty()));
     let show_tb = in_trash && !st.trash_items.is_empty();
     let l = Layout::compute(bw as i32, bh as i32, show_ib, show_tb);
     let s_sm = font_small(l.sc);
@@ -2120,6 +2344,10 @@ unsafe fn render_frame() {
             }
         }
 
+        if busy_op != OP_NONE {
+            draw_busy_overlay(pixels, stride, bw, bh, &l, list_clip, busy_op, s_bg, s_sm);
+        }
+
         let _ = ANativeWindow_unlockAndPost(st.window);
         if !FRAME_LOGGED.swap(true, Ordering::Relaxed) {
             log(&format!("frame pertama {}x{}", bw, bh));
@@ -2128,17 +2356,12 @@ unsafe fn render_frame() {
     }
 
     // Scanning progress strip directly below header
-    if st.scanning {
+    if st.scanning && busy_op == OP_NONE {
         let row0 = l.hh + l.accent_h;
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0) as f64;
-        let phase = (t / 700.0).sin().abs() as f32;
-        let bar_w = (l.w as f32 * 0.33) as i32;
-        let bar_x = ((l.w - bar_w) as f32 * phase) as i32;
         let bar_h = (5.0 * l.sc).round().max(4.0) as i32;
-        fill_rect(pixels, stride, bw, bh, bar_x, row0, bar_x + bar_w, row0 + bar_h, COL_ACCENT);
+        let strip = IRect { x0: 0, y0: row0, x1: l.w, y1: row0 + bar_h };
+        let full = IRect { x0: 0, y0: 0, x1: l.w, y1: l.h };
+        draw_progress_bar(pixels, stride, bw, bh, strip, full, 0, 0);
     }
 
     // 3. Delete / multi-select confirmation info bar
@@ -2417,9 +2640,9 @@ unsafe fn render_frame() {
             pixels, stride, bw, bh, l.zoom_out_btn, tree_clip, false,
             if st.zoom > ZOOM_MIN + 0.01 { COL_TXT } else { COL_TXT_DIM },
         );
-    } else if l.tree_h > 40 {
+    } else if l.tree_h > 40 && busy_op == OP_NONE {
         let card_w = ((l.w as f32) * 0.84) as i32;
-        let card_h = ((104.0 * l.sc).round() as i32).min(l.tree_h - 2 * l.pad).max(40);
+        let card_h = ((118.0 * l.sc).round() as i32).min(l.tree_h - 2 * l.pad).max(48);
         let cx0 = (l.w - card_w) / 2;
         let cy0 = l.tree_y + (l.tree_h - card_h) / 2;
         let card = IRect { x0: cx0, y0: cy0, x1: cx0 + card_w, y1: cy0 + card_h };
@@ -2427,8 +2650,15 @@ unsafe fn render_frame() {
         fill_rect_clip(pixels, stride, bw, bh, card.x0, card.y0, card.x1, card.y1, tree_clip, COL_SURFACE);
         fill_rect_clip(pixels, stride, bw, bh, card.x0, card.y0, card.x1, card.y0 + l.accent_h, tree_clip, COL_ACCENT);
 
+        let scan_sub;
         let (title, sub) = if st.scanning {
-            ("SCANNING STORAGE", "PLEASE WAIT...")
+            let cnt = SCAN_COUNT.load(Ordering::Relaxed);
+            scan_sub = if cnt > 0 {
+                format!("{} ITEMS SCANNED", cnt)
+            } else {
+                "PLEASE WAIT...".to_string()
+            };
+            ("SCANNING STORAGE", scan_sub.as_str())
         } else if !st.storage_granted {
             ("PERMISSION REQUIRED", "ENABLE ALL FILES ACCESS")
         } else if st.scanned {
@@ -2437,11 +2667,26 @@ unsafe fn render_frame() {
             ("READY TO SCAN", "TAP SCREEN TO START")
         };
 
+        let bar_space = if st.scanning { (16.0 * l.sc).round() as i32 } else { 0 };
+        let text_bot = (card.y1 - l.pad - bar_space).max(card.y0 + l.accent_h + 10);
+        let text_mid = card.y0 + l.accent_h + l.pad + (text_bot - (card.y0 + l.accent_h + l.pad)) / 2;
         let ts = if text_width(title, s_bg) <= card.width() - 2 * l.pad { s_bg } else { s_sm };
-        let top_rect = IRect { x0: card.x0 + l.pad, y0: card.y0 + l.accent_h + l.pad, x1: card.x1 - l.pad, y1: card.y0 + card.height() / 2 + 4 };
-        let bot_rect = IRect { x0: card.x0 + l.pad, y0: card.y0 + card.height() / 2 + 4, x1: card.x1 - l.pad, y1: card.y1 - l.pad };
+        let top_rect = IRect { x0: card.x0 + l.pad, y0: card.y0 + l.accent_h + l.pad, x1: card.x1 - l.pad, y1: text_mid };
+        let bot_rect = IRect { x0: card.x0 + l.pad, y0: text_mid, x1: card.x1 - l.pad, y1: text_bot };
         draw_centered_text(pixels, stride, bw, bh, title, top_rect, ts, COL_TXT, false);
-        draw_centered_text(pixels, stride, bw, bh, sub, bot_rect, s_sm, COL_TXT_DIM, false);
+        draw_centered_text(pixels, stride, bw, bh, sub, bot_rect, s_sm, if st.scanning { COL_ACCENT } else { COL_TXT_DIM }, false);
+
+        if st.scanning {
+            let bar_h = (6.0 * l.sc).round().max(5.0) as i32;
+            let bar_y1 = card.y1 - l.pad * 2;
+            let bar_y0 = (bar_y1 - bar_h).max(text_bot);
+            let bar_rect = IRect { x0: card.x0 + l.pad * 2, y0: bar_y0, x1: card.x1 - l.pad * 2, y1: bar_y1 };
+            draw_progress_bar(pixels, stride, bw, bh, bar_rect, tree_clip, 0, 0);
+        }
+    }
+
+    if busy_op != OP_NONE {
+        draw_busy_overlay(pixels, stride, bw, bh, &l, tree_clip, busy_op, s_bg, s_sm);
     }
 
     let _ = ANativeWindow_unlockAndPost(st.window);
@@ -2458,16 +2703,22 @@ static NOWIN_LOGGED: AtomicBool = AtomicBool::new(false);
 // ============================================================
 
 fn render_loop() {
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
+    let mut last_frame = Instant::now();
     loop {
+        let frame_start = Instant::now();
+        let dt = frame_start.saturating_duration_since(last_frame).as_secs_f32().clamp(0.001, 0.05);
+        last_frame = frame_start;
+        let mut active = false;
+
         unsafe {
             if !has_state() {
-                std::thread::sleep(std::time::Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(80));
                 continue;
             }
             let st = state();
             if st.quit {
-                std::thread::sleep(std::time::Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(80));
                 continue;
             }
             if !NOWIN_LOGGED.load(Ordering::Relaxed) && !st.has_window && t0.elapsed().as_secs() >= 12 {
@@ -2477,12 +2728,50 @@ fn render_loop() {
                     st.scanned, st.storage_granted
                 ));
             }
-            if st.redraw || st.scanning {
+
+            // Advance smooth scroll fling inertia when finger is lifted
+            if st.touch.is_none() {
+                let decay = (-5.5 * dt).exp();
+                if st.view_mode == ViewMode::List && st.list_vel.abs() > 1.0 {
+                    let prev = st.list_scroll;
+                    st.list_scroll += st.list_vel * dt;
+                    let l = current_layout(st);
+                    clamp_list_scroll(st, &l);
+                    st.list_vel *= decay;
+                    if (st.list_scroll - prev).abs() < 0.05 || st.list_vel.abs() < 20.0 {
+                        st.list_vel = 0.0;
+                    }
+                    st.redraw = true;
+                } else if st.view_mode == ViewMode::Trash && st.trash_vel.abs() > 1.0 {
+                    let prev = st.trash_scroll;
+                    st.trash_scroll += st.trash_vel * dt;
+                    let l = current_layout(st);
+                    clamp_trash_scroll(st, &l);
+                    st.trash_vel *= decay;
+                    if (st.trash_scroll - prev).abs() < 0.05 || st.trash_vel.abs() < 20.0 {
+                        st.trash_vel = 0.0;
+                    }
+                    st.redraw = true;
+                }
+            }
+
+            let busy = BUSY_OP.load(Ordering::Acquire) != OP_NONE;
+            if st.redraw || st.scanning || busy {
                 render_frame();
                 st.redraw = false;
+                active = true;
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        if active {
+            let elapsed = frame_start.elapsed();
+            let target = Duration::from_millis(16);
+            if elapsed < target {
+                std::thread::sleep(target - elapsed);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -2517,14 +2806,18 @@ pub extern "C" fn ANativeActivity_onCreate(
             tiles: Vec::new(),
             list_entries: Vec::new(),
             list_scroll: 0.0,
+            list_vel: 0.0,
             list_sel: Vec::new(),
             sel: None,
             sel_acked: false,
             redraw: true,
+            buf_w: 0,
+            buf_h: 0,
             view_mode: ViewMode::Treemap,
             prev_mode: ViewMode::Treemap,
             trash_items: Vec::new(),
             trash_scroll: 0.0,
+            trash_vel: 0.0,
             confirm_empty_trash: false,
             trash_dirty_scan: false,
             zoom: ZOOM_MIN,
@@ -2532,6 +2825,7 @@ pub extern "C" fn ANativeActivity_onCreate(
             pan_y: 0.0,
             touch: None,
             last_touch: None,
+            last_move_t: None,
             moved: false,
             swipe_back: false,
             pinching: false,

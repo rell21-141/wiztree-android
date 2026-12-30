@@ -1,4 +1,4 @@
-# WizTree Android — Design Spec v6 (v0.3.2)
+# WizTree Android — Design Spec v7 (v0.3.3)
 
 Prinsip: dark utility theme ala alat disk-analyzer profesional. Kontras tinggi,
 informasi dulu, ornamen minimal. Semua ukuran dalam **dp** (density-independent),
@@ -83,7 +83,11 @@ Semua teks di-clip ketat ke batas kontainer/tile (`draw_text_clip`) dan di-trunc
 - **Safety Net / Trash**: tampilan daftar kartu scrollable untuk semua item di `.wiztree_trash/` (dikecualikan dari scan). Tiap kartu menampilkan nama, lokasi asal, ukuran, tombol `RESTORE` (`restore`, otomatis membuat folder asal & menghindari timpa file), dan `DELETE FOREVER` (`danger`), ditambah bar `EMPTY` dengan konfirmasi 2 langkah (`DELETE ALL? [YES] [CANCEL]`).
 - **Treemap**: tinggi = `h - header - accent - infobar - bottom_inset`, semua tile & label di-clip ke area treemap. Warna tile mengikuti **thermal heatmap** berbasis log ukuran relatif di folder aktif (`heat-0` biru sejuk → `heat-100` merah panas). Folder ditandai garis highlight tipis di sisi atas tile + akhiran `/` pada nama.
 - **Kontrol Zoom (ala Google Maps, Treemap mode)**: pinch-to-zoom 2 jari (`1x–12x`), geser 1 jari saat zoom aktif, serta tombol floating `+`, `-`, dan tombol reset (`2.5X`) di kanan bawah treemap. Label tile kecil otomatis muncul saat diperbesar.
-- **Status kosong / scanning**: kartu terpusat (`surface` + garis `accent` di atas) dengan judul & subjudul bahasa Inggris yang jelas.
+- **Status kosong / scanning / operasi file (non-blocking)**:
+  - Semua operasi I/O berat (`TO TRASH`, `RESTORE`, `DELETE FOREVER`, `EMPTY TRASH`, dan `SCANNING`) berjalan di **background thread** agar input thread tidak pernah terblokir (anti-ANR).
+  - Saat operasi berjalan, muncul overlay kartu progres (`MOVING TO TRASH`, `RESTORING`, `DELETING FOREVER`, `EMPTYING TRASH`) lengkap dengan progress bar + hitungan `N / TOTAL ITEMS`, dan saat scan menampilkan hitungan `N ITEMS SCANNED` secara live.
+- **Scroll & Performa 60fps**:
+  - Render loop berjalan di 60fps (`~16ms`) dengan cached `setBuffersGeometry`, drain semua motion event per frame, dan **fling scroll inertia** (momentum halus saat jari dilepas di List mode maupun Trash).
 
 ## 3. Interaksi
 | Gesture | Aksi |

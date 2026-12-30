@@ -202,15 +202,17 @@ pub fn permanent_delete(item: &TrashItem) -> bool {
     std::fs::remove_dir_all(&item.entry_dir).is_ok()
 }
 
-/// Permanently delete all items in `.wiztree_trash`.
-pub fn empty_trash() -> bool {
+/// Permanently delete all items in `.wiztree_trash`, reporting `(done, total)`.
+pub fn empty_trash_progress<F: FnMut(usize, usize)>(mut on_progress: F) -> bool {
     let rd = match std::fs::read_dir(TRASH_DIR) {
         Ok(r) => r,
         Err(_) => return true,
     };
+    let paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let total = paths.len();
+    on_progress(0, total);
     let mut all_ok = true;
-    for e in rd.flatten() {
-        let p = e.path();
+    for (idx, p) in paths.into_iter().enumerate() {
         let ok = if p.is_dir() {
             std::fs::remove_dir_all(&p).is_ok()
         } else {
@@ -219,6 +221,7 @@ pub fn empty_trash() -> bool {
         if !ok {
             all_ok = false;
         }
+        on_progress(idx + 1, total);
     }
     all_ok
 }
