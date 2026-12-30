@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">#FF101010</item>
+        <item name="android:navigationBarColor">#FF101010</item>
+    </style>
+    <color name="ic_bg">#FF1E1E1E</color>
+    <string name="app_name">WizTree</string>
+</resources>

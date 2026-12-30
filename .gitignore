@@ -1,0 +1,17 @@
+# Rust build output
+app/target/
+
+# APK build artifacts
+build/
+*.apk
+*.idsig
+
+# Local signing keystores
+signing/
+*.keystore
+*.jks
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
