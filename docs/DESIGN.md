@@ -1,4 +1,4 @@
-# WizTree Android — Design Spec v7 (v0.3.3)
+# WizTree Android — Design Spec v8 (v0.3.4)
 
 Prinsip: dark utility theme ala alat disk-analyzer profesional. Kontras tinggi,
 informasi dulu, ornamen minimal. Semua ukuran dalam **dp** (density-independent),
