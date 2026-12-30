@@ -1,4 +1,4 @@
-# WizTree Android — Design Spec v5 (v0.3.1)
+# WizTree Android — Design Spec v6 (v0.3.2)
 
 Prinsip: dark utility theme ala alat disk-analyzer profesional. Kontras tinggi,
 informasi dulu, ornamen minimal. Semua ukuran dalam **dp** (density-independent),
@@ -73,10 +73,13 @@ Semua teks di-clip ketat ke batas kontainer/tile (`draw_text_clip`) dan di-trunc
   - **View Mode Toggle (`mode_btn`)**: beralih instan antara **Treemap** (ikon list) dan **File Browser List** (ikon treemap dengan highlight accent).
   - **Trash / Safety Net (`trash_btn`)**: membuka daftar Safety Net dengan badge jumlah item saat tidak kosong.
 - **File Browser (List) Mode (ala ZArchiver + Heatmap WizTree)**: daftar kartu scrollable 64dp yang diurutkan dari ukuran terbesar ke terkecil. Tiap baris memuat:
-  - Strip vertikal thermal heat 6dp di sisi kiri + badge kotak 34dp berwarna heatmap (ikon folder mini untuk folder, atau ekstensi 3 huruf kapital seperti `MP4`/`APK`/`ZIP` untuk file).
+  - Strip vertikal thermal heat 6dp di sisi kiri + badge kotak 34dp berwarna heatmap (ikon folder mini untuk folder, atau ekstensi 3 huruf kapital seperti `MP4`/`APK`/`ZIP` untuk file; berubah menjadi **ikon centang** berwarna accent saat dipilih).
   - Nama item terang (akhiran `/` untuk folder), metadata redup di bawah (`N ITEMS - XX%` atau `FILE - XX%`), dan ukuran rata kanan berwarna thermal heat.
   - Bar proporsi thermal 3dp di tepi bawah kartu yang memvisualisasikan porsi ukuran item terhadap folder aktif.
-- **Info bar hapus (76dp)**: muncul saat file di-tap (baik di Treemap maupun List mode); baris atas nama file + ukuran, baris bawah tombol `TO TRASH` (`danger`) dan `CANCEL` (`btn-dim`) sejajar — memindahkan item secara aman ke `/storage/emulated/0/.wiztree_trash/` tanpa langsung menghapus permanen.
+  - **Multi-Select (File & Folder)**: tap badge/ikon kiri pada folder atau file (atau tap file mana saja) untuk masuk mode multi-select; saat mode aktif, tap di mana saja pada baris file/folder akan toggle seleksi. Action bar menampilkan jumlah item + total ukuran serta tombol **`TO TRASH`**, **`ALL`/`NONE`**, dan **`CANCEL`**.
+- **Info bar hapus (76dp)**:
+  - Di **Treemap**: muncul saat 1 file di-tap; baris bawah tombol `TO TRASH` (`danger`) dan `CANCEL` (`btn-dim`).
+  - Di **List mode**: muncul saat 1 atau lebih file/folder dipilih; baris atas menampilkan nama (1 item) atau `N SELECTED` + total ukuran, baris bawah tombol `TO TRASH` (`danger`), `ALL`/`NONE` (`btn-dim`), dan `CANCEL` (`btn-dim`). Semua item terpilih dipindahkan aman ke `/storage/emulated/0/.wiztree_trash/`.
 - **Safety Net / Trash**: tampilan daftar kartu scrollable untuk semua item di `.wiztree_trash/` (dikecualikan dari scan). Tiap kartu menampilkan nama, lokasi asal, ukuran, tombol `RESTORE` (`restore`, otomatis membuat folder asal & menghindari timpa file), dan `DELETE FOREVER` (`danger`), ditambah bar `EMPTY` dengan konfirmasi 2 langkah (`DELETE ALL? [YES] [CANCEL]`).
 - **Treemap**: tinggi = `h - header - accent - infobar - bottom_inset`, semua tile & label di-clip ke area treemap. Warna tile mengikuti **thermal heatmap** berbasis log ukuran relatif di folder aktif (`heat-0` biru sejuk → `heat-100` merah panas). Folder ditandai garis highlight tipis di sisi atas tile + akhiran `/` pada nama.
 - **Kontrol Zoom (ala Google Maps, Treemap mode)**: pinch-to-zoom 2 jari (`1x–12x`), geser 1 jari saat zoom aktif, serta tombol floating `+`, `-`, dan tombol reset (`2.5X`) di kanan bawah treemap. Label tile kecil otomatis muncul saat diperbesar.
@@ -86,8 +89,11 @@ Semua teks di-clip ketat ke batas kontainer/tile (`draw_text_clip`) dan di-trunc
 | Gesture | Aksi |
 |---|---|
 | Tap tombol mode (`[≡]` / `[⊞]`) di header | toggle antara **Treemap** dan **File Browser (List)** mode |
-| Tap tile / baris folder | masuk (drill-down) + reset zoom / scroll |
-| Tap tile / baris file | seleksi → tampilkan info bar `TO TRASH` / `CANCEL` |
+| Tap badge kiri baris folder/file (di List mode) | pilih/batal pilih folder atau file (masuk multi-select) |
+| Tap baris mana saja (saat multi-select aktif di List) | toggle pilih file atau folder |
+| Tap `ALL` / `NONE` (info bar List) | pilih semua / batalkan semua item di folder aktif |
+| Tap tile / badan baris folder (saat tidak multi-select) | masuk (drill-down) + reset zoom / scroll |
+| Tap tile file (di Treemap) / baris file (di List) | seleksi → tampilkan info bar `TO TRASH` / `CANCEL` |
 | Drag vertikal (di List mode) | scroll daftar file/folder |
 | Pinch 2 jari / tombol `+` `-` (di Treemap) | zoom in / zoom out treemap (`1x–12x`) |
 | Drag 1 jari (di Treemap saat zoom > 1x) | geser (pan) treemap |

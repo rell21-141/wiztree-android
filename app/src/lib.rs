@@ -442,6 +442,9 @@ struct Layout {
     trash_btn: IRect,
     del_btn: IRect,
     cancel_btn: IRect,
+    list_del_btn: IRect,
+    list_all_btn: IRect,
+    list_cancel_btn: IRect,
     zoom_in_btn: IRect,
     zoom_out_btn: IRect,
     zoom_reset_btn: IRect,
@@ -494,6 +497,19 @@ impl Layout {
         let del_btn = IRect { x0: pad, y0: btn_y0, x1: (mid_x - pad / 2).max(pad), y1: btn_y1 };
         let cancel_btn = IRect { x0: mid_x + pad / 2, y0: btn_y0, x1: (w - pad).max(mid_x + pad / 2), y1: btn_y1 };
 
+        // List multi-select action bar: [TO TRASH (44%)] [ALL/NONE (24%)] [CANCEL (32%)]
+        let avail_w = (w - 4 * pad).max(3);
+        let ld_w = (avail_w * 44) / 100;
+        let la_w = (avail_w * 24) / 100;
+        let list_del_btn = IRect { x0: pad, y0: btn_y0, x1: pad + ld_w, y1: btn_y1 };
+        let list_all_btn = IRect { x0: list_del_btn.x1 + pad, y0: btn_y0, x1: list_del_btn.x1 + pad + la_w, y1: btn_y1 };
+        let list_cancel_btn = IRect {
+            x0: list_all_btn.x1 + pad,
+            y0: btn_y0,
+            x1: (w - pad).max(list_all_btn.x1 + pad),
+            y1: btn_y1,
+        };
+
         let bottom = (DP_BOTTOM_INSET * sc).round() as i32;
         let tree_y = ib_y0 + ibh;
         let tree_h = (h - tree_y - bottom).max(0);
@@ -543,6 +559,7 @@ impl Layout {
         Layout {
             w, h, sc, pad, accent_h, hh, ibh, tree_y, tree_h,
             up_btn, mode_btn, trash_btn, del_btn, cancel_btn,
+            list_del_btn, list_all_btn, list_cancel_btn,
             zoom_in_btn, zoom_out_btn, zoom_reset_btn,
             trash_bar_h, trash_list_y, trash_list_h,
             empty_btn, empty_yes_btn, empty_no_btn,
@@ -589,13 +606,20 @@ fn clamp_trash_scroll(st: &mut AppState, l: &Layout) {
     st.trash_scroll = st.trash_scroll.clamp(0.0, max_s);
 }
 
+fn list_badge_hit_x(l: &Layout, row: IRect) -> f32 {
+    let strip_w = (6.0 * l.sc).round().max(4.0) as i32;
+    let badge_sz = (34.0 * l.sc).round().max(24.0) as i32;
+    (row.x0 + strip_w + l.pad + badge_sz + l.pad) as f32
+}
+
 unsafe fn current_layout(st: &AppState) -> Layout {
     let (w, h) = if st.has_window && !st.window.is_null() {
         (ANativeWindow_getWidth(st.window).max(1), ANativeWindow_getHeight(st.window).max(1))
     } else {
         (720, 1504)
     };
-    let show_ib = st.view_mode != ViewMode::Trash && st.sel.is_some() && st.sel_acked;
+    let show_ib = (st.view_mode == ViewMode::Treemap && st.sel.is_some() && st.sel_acked)
+        || (st.view_mode == ViewMode::List && !st.list_sel.is_empty());
     let show_tb = st.view_mode == ViewMode::Trash && !st.trash_items.is_empty();
     Layout::compute(w, h, show_ib, show_tb)
 }
@@ -691,6 +715,7 @@ struct AppState {
     tiles: Vec<Tile>,
     list_entries: Vec<ListEntry>,
     list_scroll: f32,
+    list_sel: Vec<u32>,
     sel: Option<u32>,
     sel_acked: bool,
     redraw: bool,
@@ -773,6 +798,7 @@ unsafe fn rebuild_inner(keep_sel: Option<u32>) {
     let st = state();
     st.tiles.clear();
     st.list_entries.clear();
+    st.list_sel.clear();
     st.sel = keep_sel;
     if keep_sel.is_none() { st.sel_acked = false; }
     let data = match &st.data { Some(d) => d, None => return };
@@ -1137,7 +1163,12 @@ unsafe fn input_loop() {
                         if st.swipe_back && st.view_mode == ViewMode::Trash {
                             exit_trash(st);
                         } else if st.swipe_back && (st.view_mode == ViewMode::List || st.zoom <= 1.01) {
-                            if st.path_stack.len() > 1 {
+                            if st.view_mode == ViewMode::List && !st.list_sel.is_empty() {
+                                st.list_sel.clear();
+                                let nl = current_layout(st);
+                                clamp_list_scroll(st, &nl);
+                                st.redraw = true;
+                            } else if st.path_stack.len() > 1 {
                                 st.path_stack.pop();
                                 st.list_scroll = 0.0;
                                 reset_viewport(st);
@@ -1152,6 +1183,14 @@ unsafe fn input_loop() {
             }
         }
         AInputQueue_finishEvent(q, ev, 1);
+    }
+}
+
+fn toggle_list_sel(st: &mut AppState, node: u32) {
+    if let Some(pos) = st.list_sel.iter().position(|&n| n == node) {
+        st.list_sel.swap_remove(pos);
+    } else {
+        st.list_sel.push(node);
     }
 }
 
@@ -1175,6 +1214,11 @@ unsafe fn handle_tap(x: f32, y: f32) {
         if l.up_btn.contains(x, y) {
             if st.view_mode == ViewMode::Trash {
                 exit_trash(st);
+            } else if st.view_mode == ViewMode::List && !st.list_sel.is_empty() {
+                st.list_sel.clear();
+                let nl = current_layout(st);
+                clamp_list_scroll(st, &nl);
+                st.redraw = true;
             } else if st.path_stack.len() > 1 {
                 st.path_stack.pop();
                 st.list_scroll = 0.0;
@@ -1188,11 +1232,15 @@ unsafe fn handle_tap(x: f32, y: f32) {
                 ViewMode::Trash => ViewMode::Treemap,
             };
             st.prev_mode = st.view_mode;
+            st.list_sel.clear();
+            st.sel = None;
+            st.sel_acked = false;
             st.list_scroll = 0.0;
-            st.redraw = true;
+            rebuild_tiles();
         } else if st.view_mode != ViewMode::Trash && l.trash_btn.contains(x, y) {
             st.prev_mode = st.view_mode;
             st.view_mode = ViewMode::Trash;
+            st.list_sel.clear();
             st.sel = None;
             st.sel_acked = false;
             st.confirm_empty_trash = false;
@@ -1266,9 +1314,27 @@ unsafe fn handle_tap(x: f32, y: f32) {
         return;
     }
 
-    // Delete confirmation info bar
+    // Delete / multi-select confirmation info bar
     if l.ibh > 0 && y < l.tree_y as f32 {
-        if l.del_btn.contains(x, y) {
+        if st.view_mode == ViewMode::List {
+            if l.list_del_btn.contains(x, y) {
+                delete_list_sel();
+            } else if l.list_all_btn.contains(x, y) {
+                if st.list_sel.len() == st.list_entries.len() {
+                    st.list_sel.clear();
+                } else {
+                    st.list_sel = st.list_entries.iter().map(|e| e.node).collect();
+                }
+                let nl = current_layout(st);
+                clamp_list_scroll(st, &nl);
+                st.redraw = true;
+            } else if l.list_cancel_btn.contains(x, y) {
+                st.list_sel.clear();
+                let nl = current_layout(st);
+                clamp_list_scroll(st, &nl);
+                st.redraw = true;
+            }
+        } else if l.del_btn.contains(x, y) {
             delete_sel();
         } else {
             st.sel = None;
@@ -1286,7 +1352,7 @@ unsafe fn handle_tap(x: f32, y: f32) {
         return;
     }
 
-    // File Browser (List) mode tap handling
+    // File Browser (List) mode tap handling (multi-select for both files & folders)
     if st.view_mode == ViewMode::List {
         if y < l.tree_y as f32 || y >= (l.tree_y + l.tree_h) as f32 {
             return;
@@ -1302,25 +1368,19 @@ unsafe fn handle_tap(x: f32, y: f32) {
                     Some(d) => d.node(node_idx).is_dir,
                     None => return,
                 };
-                if is_dir {
-                    st.sel = None;
-                    st.sel_acked = false;
+                if !st.list_sel.is_empty() || !is_dir || x < list_badge_hit_x(&l, row) {
+                    toggle_list_sel(st, node_idx);
+                    let nl = current_layout(st);
+                    clamp_list_scroll(st, &nl);
+                    st.redraw = true;
+                } else {
                     st.path_stack.push(node_idx);
                     st.list_scroll = 0.0;
                     reset_viewport(st);
                     rebuild_tiles();
-                } else {
-                    st.sel = Some(node_idx);
-                    st.sel_acked = true;
-                    rebuild_tiles_keep_sel(node_idx);
                 }
                 return;
             }
-        }
-        if st.sel_acked {
-            st.sel = None;
-            st.sel_acked = false;
-            rebuild_tiles();
         }
         return;
     }
@@ -1374,14 +1434,7 @@ unsafe fn handle_tap(x: f32, y: f32) {
     }
 }
 
-unsafe fn delete_sel() {
-    let st = state();
-    let target = match st.sel { Some(n) => n, None => return };
-    let data = match &st.data { Some(d) => d, None => return };
-    let target_node = data.node(target);
-    let target_size = target_node.size;
-    let target_is_dir = target_node.is_dir;
-
+fn node_full_path(data: &ScanData, target: u32) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = target;
     loop {
@@ -1396,6 +1449,18 @@ unsafe fn delete_sel() {
         path.push('/');
         path.push_str(p);
     }
+    path
+}
+
+unsafe fn delete_sel() {
+    let st = state();
+    let target = match st.sel { Some(n) => n, None => return };
+    let data = match &st.data { Some(d) => d, None => return };
+    let target_node = data.node(target);
+    let target_size = target_node.size;
+    let target_is_dir = target_node.is_dir;
+    let path = node_full_path(data, target);
+
     log(&format!("move_to_trash: {}", path));
     st.sel = None;
     st.sel_acked = false;
@@ -1405,6 +1470,37 @@ unsafe fn delete_sel() {
     st.scanned = false;
     st.data = None;
     st.tiles.clear();
+    st.list_entries.clear();
+    start_scan();
+}
+
+unsafe fn delete_list_sel() {
+    let st = state();
+    if st.list_sel.is_empty() { return; }
+    let items: Vec<(String, u64, bool)> = {
+        let data = match &st.data { Some(d) => d, None => return };
+        st.list_sel
+            .iter()
+            .map(|&idx| {
+                let n = data.node(idx);
+                (node_full_path(data, idx), n.size, n.is_dir)
+            })
+            .collect()
+    };
+    st.list_sel.clear();
+    st.sel = None;
+    st.sel_acked = false;
+
+    for (path, size, is_dir) in items {
+        let ok = trash::move_to_trash(&path, size, is_dir);
+        log(&format!("move_to_trash(multi) {}: {}", path, ok));
+    }
+
+    st.trash_items = trash::list_trash();
+    st.scanned = false;
+    st.data = None;
+    st.tiles.clear();
+    st.list_entries.clear();
     start_scan();
 }
 
@@ -1739,6 +1835,38 @@ fn draw_folder_mini_icon(
     fill_rect_clip(pixels, stride, bw, bh, x0, y0 + tab_h, x0 + fw, y0 + fh, clip, color);
 }
 
+fn draw_check_icon(
+    pixels: &mut [u32],
+    stride: usize,
+    bw: usize,
+    bh: usize,
+    rect: IRect,
+    clip: IRect,
+    color: u32,
+) {
+    let cx = (rect.x0 + rect.x1) / 2;
+    let cy = (rect.y0 + rect.y1) / 2;
+    let sz = rect.width().min(rect.height());
+    let t = (sz / 10).max(3);
+    let left_len = (sz / 6).max(4);
+    let right_len = (sz * 2 / 7).max(7);
+    let vx = cx - left_len / 3;
+    let vy = cy + left_len / 2;
+
+    // Short left downward stroke
+    for i in 0..=left_len {
+        let px = vx - i;
+        let py = vy - i;
+        fill_rect_clip(pixels, stride, bw, bh, px - t / 2, py - t / 2, px + (t + 1) / 2, py + (t + 1) / 2, clip, color);
+    }
+    // Long right upward stroke
+    for i in 0..=right_len {
+        let px = vx + i;
+        let py = vy - i;
+        fill_rect_clip(pixels, stride, bw, bh, px - t / 2, py - t / 2, px + (t + 1) / 2, py + (t + 1) / 2, clip, color);
+    }
+}
+
 unsafe fn render_frame() {
     let st = state();
     if !st.has_window || st.window.is_null() { return; }
@@ -1757,7 +1885,8 @@ unsafe fn render_frame() {
     let pixels = std::slice::from_raw_parts_mut(buf.bits as *mut u32, stride * bh);
 
     let in_trash = st.view_mode == ViewMode::Trash;
-    let show_ib = !in_trash && st.sel.is_some() && st.sel_acked;
+    let show_ib = (st.view_mode == ViewMode::Treemap && st.sel.is_some() && st.sel_acked)
+        || (st.view_mode == ViewMode::List && !st.list_sel.is_empty());
     let show_tb = in_trash && !st.trash_items.is_empty();
     let l = Layout::compute(bw as i32, bh as i32, show_ib, show_tb);
     let s_sm = font_small(l.sc);
@@ -1770,7 +1899,9 @@ unsafe fn render_frame() {
     fill_rect(pixels, stride, bw, bh, 0, 0, l.w, l.hh, COL_SURFACE);
     fill_rect(pixels, stride, bw, bh, 0, l.hh, l.w, l.hh + l.accent_h, COL_ACCENT);
 
-    let can_up = in_trash || st.path_stack.len() > 1;
+    let can_up = in_trash
+        || st.path_stack.len() > 1
+        || (st.view_mode == ViewMode::List && !st.list_sel.is_empty());
     fill_rect(
         pixels, stride, bw, bh,
         l.up_btn.x0, l.up_btn.y0, l.up_btn.x1, l.up_btn.y1,
@@ -2010,11 +2141,49 @@ unsafe fn render_frame() {
         fill_rect(pixels, stride, bw, bh, bar_x, row0, bar_x + bar_w, row0 + bar_h, COL_ACCENT);
     }
 
-    // 3. Delete confirmation info bar
+    // 3. Delete / multi-select confirmation info bar
     if l.ibh > 0 {
-        if let (Some(sel_idx), Some(data)) = (st.sel, &st.data) {
+        let ib_y0 = l.hh + l.accent_h;
+        if st.view_mode == ViewMode::List && !st.list_sel.is_empty() {
+            if let Some(data) = &st.data {
+                fill_rect(pixels, stride, bw, bh, 0, ib_y0, l.w, ib_y0 + l.ibh, COL_DANGER_BG);
+
+                let top_clip = IRect { x0: l.pad, y0: ib_y0, x1: l.w - l.pad, y1: l.list_del_btn.y0 };
+                let total_sz: u64 = st.list_sel.iter().map(|&idx| data.node(idx).size).sum();
+                let sz_str = fmt_size(total_sz);
+                let sz_w = text_width(&sz_str, s_sm);
+                let nm_avail = (top_clip.width() - sz_w - l.pad).max(0);
+                let max_nm = ((nm_avail + s_sm) / (6 * s_sm)).max(1) as usize;
+                let raw_lbl = if st.list_sel.len() == 1 {
+                    let n = data.node(st.list_sel[0]);
+                    if n.is_dir {
+                        format!("{}/", data.name(n).to_uppercase())
+                    } else {
+                        data.name(n).to_uppercase()
+                    }
+                } else {
+                    format!("{} SELECTED", st.list_sel.len())
+                };
+                let nm = trunc_end(&raw_lbl, max_nm);
+                let ty = ib_y0 + ((l.list_del_btn.y0 - ib_y0) - text_height(s_sm)) / 2;
+
+                let nm_clip = IRect { x0: top_clip.x0, y0: top_clip.y0, x1: top_clip.x0 + nm_avail, y1: top_clip.y1 };
+                draw_text_clip(pixels, stride, bw, bh, &nm, top_clip.x0, ty, s_sm, COL_TXT, false, nm_clip);
+                draw_text_clip(pixels, stride, bw, bh, &sz_str, top_clip.x1 - sz_w, ty, s_sm, COL_ACCENT, false, top_clip);
+
+                // TO TRASH, ALL/NONE, and CANCEL buttons
+                fill_rect(pixels, stride, bw, bh, l.list_del_btn.x0, l.list_del_btn.y0, l.list_del_btn.x1, l.list_del_btn.y1, COL_DANGER);
+                draw_centered_text(pixels, stride, bw, bh, "TO TRASH", l.list_del_btn, s_sm, COL_TXT, false);
+
+                let all_selected = !st.list_entries.is_empty() && st.list_sel.len() == st.list_entries.len();
+                fill_rect(pixels, stride, bw, bh, l.list_all_btn.x0, l.list_all_btn.y0, l.list_all_btn.x1, l.list_all_btn.y1, COL_BTN_DIM);
+                draw_centered_text(pixels, stride, bw, bh, if all_selected { "NONE" } else { "ALL" }, l.list_all_btn, s_sm, COL_TXT, false);
+
+                fill_rect(pixels, stride, bw, bh, l.list_cancel_btn.x0, l.list_cancel_btn.y0, l.list_cancel_btn.x1, l.list_cancel_btn.y1, COL_BTN_DIM);
+                draw_centered_text(pixels, stride, bw, bh, "CANCEL", l.list_cancel_btn, s_sm, COL_TXT, false);
+            }
+        } else if let (Some(sel_idx), Some(data)) = (st.sel, &st.data) {
             let n = data.node(sel_idx);
-            let ib_y0 = l.hh + l.accent_h;
             fill_rect(pixels, stride, bw, bh, 0, ib_y0, l.w, ib_y0 + l.ibh, COL_DANGER_BG);
 
             let top_clip = IRect { x0: l.pad, y0: ib_y0, x1: l.w - l.pad, y1: l.del_btn.y0 };
@@ -2063,13 +2232,14 @@ unsafe fn render_frame() {
                 };
 
                 let n = data.node(entry.node);
-                let is_sel = Some(entry.node) == st.sel;
+                let is_sel = st.list_sel.contains(&entry.node);
                 let heat_col = heatmap_color(entry.heat);
                 let card_bg = if is_sel { COL_DANGER_BG } else { COL_SURFACE };
+                let strip_col = if is_sel { COL_ACCENT } else { heat_col };
 
                 // Card surface + left thermal heat strip
                 fill_rect_clip(pixels, stride, bw, bh, row.x0, row.y0, row.x1, row.y1, tree_clip, card_bg);
-                fill_rect_clip(pixels, stride, bw, bh, row.x0, row.y0, row.x0 + strip_w, row.y1, tree_clip, heat_col);
+                fill_rect_clip(pixels, stride, bw, bh, row.x0, row.y0, row.x0 + strip_w, row.y1, tree_clip, strip_col);
 
                 // Bottom thermal proportion bar
                 let bar_y0 = row.y1 - bar_h;
@@ -2089,12 +2259,13 @@ unsafe fn render_frame() {
                     );
                 }
 
-                // Type badge (mini folder icon or 3-char uppercase extension)
+                // Type badge (checkmark when selected, else mini folder icon or 3-char uppercase extension)
                 let content_h = (row.height() - bar_h).max(1);
                 let bx0 = row.x0 + strip_w + l.pad;
                 let by0 = row.y0 + (content_h - badge_sz) / 2;
                 let badge = IRect { x0: bx0, y0: by0, x1: bx0 + badge_sz, y1: by0 + badge_sz };
-                fill_rect_clip(pixels, stride, bw, bh, badge.x0, badge.y0, badge.x1, badge.y1, tree_clip, heat_col);
+                let badge_bg = if is_sel { COL_ACCENT } else { heat_col };
+                fill_rect_clip(pixels, stride, bw, bh, badge.x0, badge.y0, badge.x1, badge.y1, tree_clip, badge_bg);
                 let b_clip = IRect {
                     x0: badge.x0.max(row_clip.x0),
                     y0: badge.y0.max(row_clip.y0),
@@ -2102,7 +2273,9 @@ unsafe fn render_frame() {
                     y1: badge.y1.min(row_clip.y1),
                 };
                 if b_clip.width() > 0 && b_clip.height() > 0 {
-                    if n.is_dir {
+                    if is_sel {
+                        draw_check_icon(pixels, stride, bw, bh, badge, b_clip, COL_TXT_DARK);
+                    } else if n.is_dir {
                         draw_folder_mini_icon(pixels, stride, bw, bh, badge, b_clip, COL_TXT_DARK);
                     } else {
                         let ext = file_ext_badge(data.name(n));
@@ -2344,6 +2517,7 @@ pub extern "C" fn ANativeActivity_onCreate(
             tiles: Vec::new(),
             list_entries: Vec::new(),
             list_scroll: 0.0,
+            list_sel: Vec::new(),
             sel: None,
             sel_acked: false,
             redraw: true,
